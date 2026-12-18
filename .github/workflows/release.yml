@@ -1,0 +1,146 @@
+# On a `v*` tag: build `prov` for Linux (x86_64 and aarch64) and macOS
+# (Apple silicon and Intel), publish checksummed archives to a GitHub Release with build
+# provenance attestation.
+#
+# A pull request that changes this workflow runs it as a dry run: every build, nothing published.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PUBLISH: ${{ github.ref_type == 'tag' && startsWith(github.ref_name, 'v') }}
+
+jobs:
+  binaries:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            targets: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+          - label: linux-aarch64
+            targets: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+          # Build both macOS archives on one macos-15-intel runner (native x86_64 smoke test +
+          # universal-SDK arm64 cross-compile) to avoid GitHub's constrained macOS arm64 runner pool.
+          - label: macos
+            targets: x86_64-apple-darwin aarch64-apple-darwin
+            os: macos-15-intel
+    env:
+      TARGETS: ${{ matrix.targets }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -ra target_list <<< "$TARGETS"
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "${target_list[@]}"
+      # No build cache: a release is built from scratch, so nothing cached by another ref
+      # can reach it.
+      - name: Build, smoke test, and package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          version="$(cargo metadata --no-deps --format-version 1 --locked | python3 -c 'import sys,json; print(json.load(sys.stdin)["packages"][0]["version"])')"
+          if [[ "$PUBLISH" == true && "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match crate version $version"
+            exit 1
+          fi
+          host_arch="$(uname -m)"
+          read -ra target_list <<< "$TARGETS"
+          for target in "${target_list[@]}"; do
+            cargo build --release --locked --bin prov --target "$target"
+            bin="target/$target/release/prov"
+            if [[ "$target" == "${host_arch}-"* || ( "$host_arch" == "arm64" && "$target" == aarch64-* ) ]]; then
+              bin_version="$("$bin" --version | awk '{print $2}')"
+              if [[ "$bin_version" != "$version" ]]; then
+                echo "::error::binary version ($bin_version) != Cargo.toml ($version)"
+                exit 1
+              fi
+              "$bin" --help > /dev/null
+            else
+              file "$bin" | grep -qi "arm64"
+            fi
+            name="prov-$version-$target"
+            rm -rf "staging/$name"
+            mkdir -p "staging/$name"
+            cp "$bin" LICENSE-APACHE LICENSE-MIT README.md "staging/$name/"
+            COPYFILE_DISABLE=1 tar -czf "out/$name.tar.gz" -C staging "$name"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: prov-${{ matrix.label }}
+          path: out/*.tar.gz
+          if-no-files-found: error
+
+  release:
+    needs: [binaries]
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: prov-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum -- *.tar.gz | tee SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Create and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          prerelease=()
+          [[ "$TAG" != *-* ]] || prerelease=(--prerelease)
+          notes="Verify a download with \`shasum -a 256 --check --ignore-missing SHA256SUMS\`,
+          \`gh release verify-asset $TAG <archive> --repo $GH_REPO\`, and
+          \`gh attestation verify <archive> --repo $GH_REPO\`."
+          gh release create "$TAG" dist/*.tar.gz dist/SHA256SUMS \
+            --verify-tag --title "$TAG" --generate-notes --notes "$notes" "${prerelease[@]}"
+          for attempt in {1..30}; do
+            if gh release verify "$TAG" --repo "$GH_REPO"; then
+              break
+            fi
+            if [[ "$attempt" -eq 30 ]]; then
+              echo "::error::Timed out waiting for GitHub release attestation for $TAG"
+              exit 1
+            fi
+            echo "Waiting for GitHub release attestation ($attempt/30)..." >&2
+            sleep 5
+          done

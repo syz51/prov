@@ -1,0 +1,51 @@
+name: Bug report
+description: Something in prov produces a wrong finding, exit status, manifest, or run record.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is public. Use minimal synthetic files and records rather than private
+        artifacts or paths. Report security problems privately instead (see SECURITY.md).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - prov manifest (build / verify / diff)
+        - prov manifest import
+        - prov dupes
+        - prov run (recording / redaction / git / signals)
+        - prov run verify / rerun / structural comparison
+        - prov lineage
+        - Schemas (rf.manifest/1, rf.run/1, rf.finding/1)
+        - Docs / packaging / CI
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What command and inputs you ran, what you expected, and what prov reported.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      description: Minimal files, manifest/run snippet, and command sequence.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `prov --version`, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: macOS 15 arm64 / Ubuntu 24.04 x86_64, rustc 1.88.0
