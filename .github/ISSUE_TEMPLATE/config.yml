@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/syz51/prov/security/advisories/new
+    about: Report it privately, not in an issue.
+  - name: Documentation and command reference
+    url: https://github.com/syz51/prov/blob/main/README.md
+    about: Overview, command reference, and manifest/run/finding schemas.

@@ -3,7 +3,7 @@
 //! `prov` records SHA-256 content manifests of directory trees (`rf.manifest/1`), verifies
 //! them and foreign manifests, finds byte-identical files, records command runs with their
 //! inputs and outputs (`rf.run/1`), reruns and compares them, and traces lineage. Problems
-//! are reported as `rf.finding/1`. See the README for the schemas.
+//! are reported as `rf.finding/1`. See `docs/schemas.md` for the schemas.
 
 pub mod compare;
 pub mod config;

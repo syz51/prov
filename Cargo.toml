@@ -2,9 +2,11 @@
 name = "prov"
 version = "0.1.5"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.88"
 description = "Provenance for research artifacts and experiment runs: content manifests, duplicate detection, run records, reruns and lineage"
 license = "MIT OR Apache-2.0"
+homepage = "https://github.com/syz51/prov"
+repository = "https://github.com/syz51/prov"
 readme = "README.md"
 keywords = ["provenance", "reproducibility", "sha256", "manifest", "research"]
 categories = ["command-line-utilities", "science"]
