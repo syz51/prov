@@ -1,6 +1,6 @@
 [package]
 name = "prov"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 rust-version = "1.88"
 description = "Provenance for research artifacts and experiment runs: content manifests, duplicate detection, run records, reruns and lineage"

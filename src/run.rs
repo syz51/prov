@@ -5,7 +5,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -804,25 +805,178 @@ fn sanitize_name(name: &str) -> String {
     if s.is_empty() { "run".to_owned() } else { s }
 }
 
+/// How long `prov run` keeps draining stdout and stderr after the command exits when
+/// another process (such as a backgrounded grandchild) still holds a pipe open.
+pub const STREAM_DRAIN_LIMIT: Duration = Duration::from_secs(1);
+
+struct DrainGate {
+    deadline: OnceLock<Instant>,
+    limit: Duration,
+    #[cfg(unix)]
+    wake_r: std::io::PipeReader,
+}
+
+struct DrainTrigger {
+    gate: Arc<DrainGate>,
+    #[cfg(unix)]
+    wake_w: Option<std::io::PipeWriter>,
+}
+
+impl DrainTrigger {
+    fn new(limit: Duration) -> io::Result<(Self, Arc<DrainGate>)> {
+        #[cfg(unix)]
+        let (wake_r, wake_w) = std::io::pipe()?;
+        let gate = Arc::new(DrainGate {
+            deadline: OnceLock::new(),
+            limit,
+            #[cfg(unix)]
+            wake_r,
+        });
+        let trigger = DrainTrigger {
+            gate: Arc::clone(&gate),
+            #[cfg(unix)]
+            wake_w: Some(wake_w),
+        };
+        Ok((trigger, gate))
+    }
+
+    fn arm(&mut self) {
+        let _ = self.gate.deadline.set(Instant::now() + self.gate.limit);
+        #[cfg(unix)]
+        {
+            self.wake_w.take();
+        }
+    }
+}
+
+impl Drop for DrainTrigger {
+    fn drop(&mut self) {
+        let _ = self.gate.deadline.set(Instant::now());
+        #[cfg(unix)]
+        {
+            self.wake_w.take();
+        }
+    }
+}
+
 struct Tee {
     bytes: u64,
     sha256: String,
     echo_failed: bool,
     write_error: Option<String>,
+    still_open: bool,
 }
 
-fn tee(
-    mut src: impl Read,
+#[cfg(unix)]
+fn duration_to_poll_ms(d: Duration) -> libc::c_int {
+    d.as_nanos()
+        .div_ceil(1_000_000)
+        .min(libc::c_int::MAX as u128) as libc::c_int
+}
+
+/// Waits for `fd` to become readable or closed until `deadline`, retrying on `EINTR` without
+/// extending the deadline. Returns `Ok(Some(revents))` when ready, or `Ok(None)` on timeout.
+#[cfg(unix)]
+fn poll_until(fd: libc::c_int, deadline: Instant) -> io::Result<Option<libc::c_short>> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = duration_to_poll_ms(remaining);
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` is a valid pointer to one `pollfd` struct.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Ok(None);
+        }
+        return Ok(Some(pfd.revents));
+    }
+}
+
+#[cfg(unix)]
+fn tee<R: Read + std::os::unix::io::AsRawFd>(
+    mut src: R,
     mut echo: Option<Box<dyn Write + Send>>,
     file: Option<File>,
+    gate: Arc<DrainGate>,
 ) -> io::Result<Tee> {
+    use std::os::unix::io::AsRawFd;
+
     let mut file = file.map(BufWriter::new);
     let mut buf = vec![0u8; 64 * 1024];
     let mut h = Sha256::new();
     let mut total = 0u64;
     let mut echo_failed = false;
     let mut write_error = None;
+    let mut still_open = false;
+
+    let src_fd = src.as_raw_fd();
+    let wake_fd = gate.wake_r.as_raw_fd();
+    let mut checked_after_exit = false;
+
     loop {
+        let revents = if let Some(&deadline) = gate.deadline.get() {
+            if Instant::now() >= deadline && checked_after_exit {
+                // If all writers already closed (POLLHUP) right as the deadline elapsed,
+                // drain the finite buffered tail to EOF; otherwise stop draining.
+                match poll_until(src_fd, deadline)? {
+                    Some(re) if (re & libc::POLLHUP) != 0 => re,
+                    _ => {
+                        still_open = true;
+                        break;
+                    }
+                }
+            } else {
+                checked_after_exit = true;
+                match poll_until(src_fd, deadline)? {
+                    Some(re) => re,
+                    None => {
+                        still_open = true;
+                        break;
+                    }
+                }
+            }
+        } else {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: src_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            // SAFETY: `pfds` is a valid 2-element array of `pollfd`.
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if pfds[0].revents == 0 {
+                continue;
+            }
+            pfds[0].revents
+        };
+
+        if (revents & libc::POLLNVAL) != 0 {
+            return Err(io::Error::from_raw_os_error(libc::EBADF));
+        }
+
         let n = match src.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
@@ -856,6 +1010,112 @@ fn tee(
         sha256: hex(&h.finalize()),
         echo_failed,
         write_error,
+        still_open,
+    })
+}
+
+#[cfg(not(unix))]
+fn tee<R: Read + Send + 'static>(
+    mut src: R,
+    mut echo: Option<Box<dyn Write + Send>>,
+    file: Option<File>,
+    gate: Arc<DrainGate>,
+) -> io::Result<Tee> {
+    use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
+
+    let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+
+    let mut file = file.map(BufWriter::new);
+    let mut h = Sha256::new();
+    let mut total = 0u64;
+    let mut echo_failed = false;
+    let mut write_error = None;
+    let mut still_open = false;
+    let mut checked_after_exit = false;
+
+    loop {
+        let chunk = match gate.deadline.get() {
+            Some(&deadline) => {
+                if Instant::now() >= deadline && checked_after_exit {
+                    still_open = true;
+                    break;
+                }
+                checked_after_exit = true;
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    match rx.try_recv() {
+                        Ok(Ok(chunk)) => chunk,
+                        Ok(Err(e)) => return Err(e),
+                        Err(TryRecvError::Disconnected) => break,
+                        Err(TryRecvError::Empty) => {
+                            still_open = true;
+                            break;
+                        }
+                    }
+                } else {
+                    match rx.recv_timeout(rem) {
+                        Ok(Ok(chunk)) => chunk,
+                        Ok(Err(e)) => return Err(e),
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {
+                            still_open = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            None => match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(e)) => return Err(e),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => continue,
+            },
+        };
+        h.update(&chunk);
+        total += chunk.len() as u64;
+        if let Some(f) = &mut file
+            && write_error.is_none()
+            && let Err(e) = f.write_all(&chunk)
+        {
+            write_error = Some(e.to_string());
+        }
+        if let Some(out) = &mut echo
+            && (out.write_all(&chunk).is_err() || out.flush().is_err())
+        {
+            echo = None;
+            echo_failed = true;
+        }
+    }
+    if let Some(mut f) = file
+        && write_error.is_none()
+        && let Err(e) = f.flush()
+    {
+        write_error = Some(e.to_string());
+    }
+    Ok(Tee {
+        bytes: total,
+        sha256: hex(&h.finalize()),
+        echo_failed,
+        write_error,
+        still_open,
     })
 }
 
@@ -1206,8 +1466,15 @@ pub fn execute(spec: &RunSpec) -> Result<RunOutcome> {
     };
     let streams = |ext: &str| spec.store_streams.then(|| format!("{id}.{ext}"));
     let (out_rel, err_rel) = (streams("stdout"), streams("stderr"));
+    struct Started {
+        child: std::process::Child,
+        out_file: Option<File>,
+        err_file: Option<File>,
+        drain_trigger: DrainTrigger,
+        drain_gate: Arc<DrainGate>,
+    }
     // Until the command starts, a failure leaves nothing behind.
-    let start = || -> Result<(std::process::Child, Option<File>, Option<File>)> {
+    let start = || -> Result<Started> {
         let open = |rel: &Option<String>| -> Result<Option<File>> {
             rel.as_ref()
                 .map(|r| {
@@ -1217,6 +1484,8 @@ pub fn execute(spec: &RunSpec) -> Result<RunOutcome> {
                 .transpose()
         };
         let (out_file, err_file) = (open(&out_rel)?, open(&err_rel)?);
+        let (drain_trigger, drain_gate) =
+            DrainTrigger::new(STREAM_DRAIN_LIMIT).context("cannot create stream drain pipe")?;
         let mut command = Command::new(argv0);
         command
             .args(&spec.argv[1..])
@@ -1228,10 +1497,22 @@ pub fn execute(spec: &RunSpec) -> Result<RunOutcome> {
         let child = command
             .spawn()
             .with_context(|| format!("cannot start {argv0}"))?;
-        Ok((child, out_file, err_file))
+        Ok(Started {
+            child,
+            out_file,
+            err_file,
+            drain_trigger,
+            drain_gate,
+        })
     };
     let clock = Instant::now();
-    let (mut child, out_file, err_file) = match start() {
+    let Started {
+        mut child,
+        out_file,
+        err_file,
+        mut drain_trigger,
+        drain_gate,
+    } = match start() {
         Ok(started) => started,
         Err(e) => {
             let files = [Some(format!("{id}.json")), out_rel, err_rel];
@@ -1249,12 +1530,15 @@ pub fn execute(spec: &RunSpec) -> Result<RunOutcome> {
         }
     };
     let (out_sink, err_sink) = (sink(true), sink(false));
-    let t_out = std::thread::spawn(move || tee(stdout, out_sink, out_file));
-    let t_err = std::thread::spawn(move || tee(stderr, err_sink, err_file));
+    let out_gate = Arc::clone(&drain_gate);
+    let err_gate = drain_gate;
+    let t_out = std::thread::spawn(move || tee(stdout, out_sink, out_file, out_gate));
+    let t_err = std::thread::spawn(move || tee(stderr, err_sink, err_file, err_gate));
     let status = child
         .wait()
         .context("waiting for the command")
         .map_err(after_start)?;
+    drain_trigger.arm();
     let out_tee = t_out
         .join()
         .expect("stdout thread panicked")
@@ -1286,6 +1570,35 @@ pub fn execute(spec: &RunSpec) -> Result<RunOutcome> {
                 _ => "command failed".to_owned(),
             },
         ));
+    }
+    let open_streams: Vec<&str> = [("stdout", &out_tee), ("stderr", &err_tee)]
+        .into_iter()
+        .filter(|(_, t)| t.still_open)
+        .map(|(label, _)| label)
+        .collect();
+    if !open_streams.is_empty() {
+        let joined = open_streams.join(" and ");
+        let pronoun = if open_streams.len() == 1 {
+            "it"
+        } else {
+            "them"
+        };
+        let limit_ms = STREAM_DRAIN_LIMIT.as_millis() as u64;
+        findings.push(
+            Finding::new(
+                "streams-open",
+                Severity::Warn,
+                &id,
+                format!(
+                    "{joined} stayed open for {} s after the command exited; stopped draining (a background process may still hold {pronoun})",
+                    STREAM_DRAIN_LIMIT.as_secs()
+                ),
+            )
+            .with_data(json!({
+                "streams": open_streams,
+                "limit_ms": limit_ms,
+            })),
+        );
     }
     for (label, t) in [("stdout", &out_tee), ("stderr", &err_tee)] {
         if t.echo_failed {
@@ -2415,5 +2728,81 @@ mod tests {
         assert!(has_url_credentials("https://u:p@host/x"));
         assert!(!has_url_credentials("https://host/x?a=b@c"));
         assert!(!has_url_credentials("/usr/bin"));
+    }
+
+    #[test]
+    fn tee_stops_at_drain_limit_when_writer_stays_open() {
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let (mut trigger, gate) = DrainTrigger::new(Duration::from_millis(80)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let file = File::create(&path).unwrap();
+        let echoed = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink: Box<dyn Write + Send> = Box::new(SharedBuf(Arc::clone(&echoed)));
+        let handle = std::thread::spawn(move || tee(rx, Some(sink), Some(file), gate));
+        tx.write_all(b"before-exit\n").unwrap();
+        tx.flush().unwrap();
+        let start = Instant::now();
+        trigger.arm();
+        let res = handle.join().unwrap().unwrap();
+        let elapsed = start.elapsed();
+        assert!(res.still_open);
+        assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+        assert_eq!(res.bytes, b"before-exit\n".len() as u64);
+        assert_eq!(res.sha256, sha256_bytes(b"before-exit\n"));
+        assert_eq!(fs::read(&path).unwrap(), b"before-exit\n");
+        assert_eq!(*echoed.lock().unwrap(), b"before-exit\n");
+        drop(tx);
+    }
+
+    #[test]
+    fn tee_closes_cleanly_when_writer_exits_before_limit() {
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let (mut trigger, gate) = DrainTrigger::new(Duration::from_millis(500)).unwrap();
+        let handle = std::thread::spawn(move || tee(rx, None, None, gate));
+        tx.write_all(b"hello\n").unwrap();
+        trigger.arm();
+        std::thread::sleep(Duration::from_millis(30));
+        tx.write_all(b"late\n").unwrap();
+        drop(tx);
+        let res = handle.join().unwrap().unwrap();
+        assert!(!res.still_open);
+        assert_eq!(res.bytes, b"hello\nlate\n".len() as u64);
+        assert_eq!(res.sha256, sha256_bytes(b"hello\nlate\n"));
+    }
+
+    #[test]
+    fn tee_stops_at_drain_limit_under_continuous_writes() {
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let (mut trigger, gate) = DrainTrigger::new(Duration::from_millis(80)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out");
+        let file = File::create(&path).unwrap();
+        let handle = std::thread::spawn(move || tee(rx, None, Some(file), gate));
+        let spammer = std::thread::spawn(move || {
+            let chunk = [b'x'; 4096];
+            while tx.write_all(&chunk).is_ok() {}
+        });
+        let start = Instant::now();
+        trigger.arm();
+        let res = handle.join().unwrap().unwrap();
+        let elapsed = start.elapsed();
+        assert!(res.still_open);
+        assert!(elapsed < Duration::from_secs(2), "elapsed {elapsed:?}");
+        let stored = fs::read(&path).unwrap();
+        assert_eq!(stored.len() as u64, res.bytes);
+        assert_eq!(sha256_bytes(&stored), res.sha256);
+        // Once tee dropped its reader, the writer gets EPIPE and exits.
+        spammer.join().unwrap();
     }
 }

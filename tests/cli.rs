@@ -1863,11 +1863,26 @@ fn killed_run_leaves_an_incomplete_marker() {
 #[cfg(unix)]
 #[test]
 fn rerun_compares_the_exit_signal() {
+    use std::os::unix::process::CommandExt;
     let t = tempfile::tempdir().unwrap();
     let d = t.path();
-    let out = prov_with(
-        d,
-        &[("SIG", "TERM")],
+    // Daemons and `nohup` ignore SIGHUP across exec; restore default dispositions for the
+    // signals this test sends to itself so the shell dies on them in every environment.
+    let run_with_sig = |sig: &str, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_prov"));
+        cmd.args(args).current_dir(d).env("SIG", sig);
+        // SAFETY: `signal` is async-signal-safe and the closure does nothing else.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        cmd.output().expect("run prov")
+    };
+    let out = run_with_sig(
+        "TERM",
         &[
             "run",
             "--state-dir",
@@ -1881,12 +1896,23 @@ fn rerun_compares_the_exit_signal() {
     );
     assert_eq!(out.status.code(), Some(128 + 15));
     let rec = record(&d.join("s")).0.to_str().unwrap().to_owned();
-    let (_, f) = rerun(d, &[("SIG", "TERM")], &rec, &[]);
+    let rerun_args = [
+        "run",
+        "rerun",
+        &rec,
+        "--state-dir",
+        "s",
+        "--quiet",
+        "--format",
+        "jsonl",
+    ];
+    let f = findings(&run_with_sig("TERM", &rerun_args));
     assert!(
         !f.iter().any(|x| x["rule"] == "exit-status-differs"),
         "{f:?}"
     );
-    let (out, f) = rerun(d, &[("SIG", "HUP")], &rec, &[]);
+    let out = run_with_sig("HUP", &rerun_args);
+    let f = findings(&out);
     assert_eq!(out.status.code(), Some(1));
     let e = f
         .iter()
@@ -1967,4 +1993,209 @@ fn run_record_names_its_status_and_old_records_still_load() {
     let out = verify(&odd);
     assert_eq!(out.status.code(), Some(2));
     assert!(stderr(&out).contains("invalid rf.run/1 record"));
+}
+
+#[cfg(unix)]
+struct KillPidFile(PathBuf);
+
+#[cfg(unix)]
+impl Drop for KillPidFile {
+    fn drop(&mut self) {
+        if let Ok(text) = fs::read_to_string(&self.0)
+            && let Ok(pid) = text.trim().parse::<libc::pid_t>()
+            && pid > 0
+        {
+            // SAFETY: best-effort cleanup of a test grandchild spawned by this test.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bounds_drain_when_grandchild_holds_streams_open() {
+    use std::time::{Duration, Instant};
+
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let _cleanup = KillPidFile(d.join("gc.pid"));
+
+    let start = Instant::now();
+    let out = prov(
+        d,
+        &[
+            "run",
+            "--state-dir",
+            "s",
+            "--no-git",
+            "--",
+            "sh",
+            "-c",
+            "sleep 30 & echo $! > gc.pid; echo out-before-limit; echo err-before-limit >&2",
+        ],
+    );
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "prov waited {elapsed:?} for a backgrounded grandchild"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "out-before-limit\n",
+        "child stdout must still reach the terminal"
+    );
+    let err = stderr(&out);
+    assert!(
+        err.contains("err-before-limit\n"),
+        "child stderr must still reach the terminal: {err}"
+    );
+    assert!(err.contains("streams-open"), "{err}");
+
+    let (rec_path, v) = record(&d.join("s"));
+    let f = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule"] == "streams-open")
+        .unwrap_or_else(|| panic!("expected streams-open finding in {v}"));
+    assert_eq!(f["severity"], "warn");
+    assert_eq!(f["subject"], v["id"]);
+    assert_eq!(
+        f["data"]["streams"],
+        serde_json::json!(["stdout", "stderr"])
+    );
+    assert_eq!(
+        f["data"]["limit_ms"],
+        prov::run::STREAM_DRAIN_LIMIT.as_millis() as u64
+    );
+
+    let runs_dir = d.join("s/runs");
+    let out_file = runs_dir.join(v["stdout"]["path"].as_str().unwrap());
+    let err_file = runs_dir.join(v["stderr"]["path"].as_str().unwrap());
+    assert_eq!(fs::read(&out_file).unwrap(), b"out-before-limit\n");
+    assert_eq!(fs::read(&err_file).unwrap(), b"err-before-limit\n");
+    assert_eq!(v["stdout"]["bytes"], b"out-before-limit\n".len() as u64);
+    assert_eq!(
+        v["stdout"]["sha256"],
+        prov::hash::sha256_bytes(b"out-before-limit\n")
+    );
+    assert_eq!(v["stderr"]["bytes"], b"err-before-limit\n".len() as u64);
+    assert_eq!(
+        v["stderr"]["sha256"],
+        prov::hash::sha256_bytes(b"err-before-limit\n")
+    );
+
+    let verify_out = prov(d, &["run", "verify", rec_path.to_str().unwrap()]);
+    assert_eq!(verify_out.status.code(), Some(0), "{}", stderr(&verify_out));
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bounds_drain_when_grandchild_holds_only_stdout_open() {
+    use std::time::{Duration, Instant};
+
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let _cleanup = KillPidFile(d.join("gc.pid"));
+
+    let start = Instant::now();
+    let out = prov(
+        d,
+        &[
+            "run",
+            "--state-dir",
+            "s",
+            "--no-git",
+            "--",
+            "sh",
+            "-c",
+            "sleep 30 2>/dev/null & echo $! > gc.pid; echo out-only; echo err-closed >&2",
+        ],
+    );
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "prov waited {elapsed:?} for a backgrounded grandchild"
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "out-only\n");
+    assert!(stderr(&out).contains("err-closed\n"), "{}", stderr(&out));
+
+    let (_, v) = record(&d.join("s"));
+    let f = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule"] == "streams-open")
+        .unwrap_or_else(|| panic!("expected streams-open finding in {v}"));
+    assert_eq!(f["data"]["streams"], serde_json::json!(["stdout"]));
+
+    let runs_dir = d.join("s/runs");
+    assert_eq!(
+        fs::read(runs_dir.join(v["stdout"]["path"].as_str().unwrap())).unwrap(),
+        b"out-only\n"
+    );
+    assert_eq!(
+        fs::read(runs_dir.join(v["stderr"]["path"].as_str().unwrap())).unwrap(),
+        b"err-closed\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_bounds_drain_when_grandchild_keeps_writing() {
+    use std::time::{Duration, Instant};
+
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let _cleanup = KillPidFile(d.join("gc.pid"));
+
+    let start = Instant::now();
+    let out = prov(
+        d,
+        &[
+            "run",
+            "--state-dir",
+            "s",
+            "--no-git",
+            "--",
+            "sh",
+            "-c",
+            "echo start; (while :; do echo noise; sleep 0.05; done) 2>/dev/null & echo $! > gc.pid",
+        ],
+    );
+    let elapsed = start.elapsed();
+
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "prov waited {elapsed:?} for a noisy backgrounded grandchild"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("start\n"),
+        "expected stdout to start with child output"
+    );
+
+    let (rec_path, v) = record(&d.join("s"));
+    let f = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule"] == "streams-open")
+        .unwrap_or_else(|| panic!("expected streams-open finding in {v}"));
+    assert_eq!(f["data"]["streams"], serde_json::json!(["stdout"]));
+
+    let runs_dir = d.join("s/runs");
+    let stored = fs::read(runs_dir.join(v["stdout"]["path"].as_str().unwrap())).unwrap();
+    assert!(stored.starts_with(b"start\n"));
+    assert_eq!(v["stdout"]["bytes"], stored.len() as u64);
+    assert_eq!(v["stdout"]["sha256"], prov::hash::sha256_bytes(&stored));
+
+    let verify_out = prov(d, &["run", "verify", rec_path.to_str().unwrap()]);
+    assert_eq!(verify_out.status.code(), Some(0), "{}", stderr(&verify_out));
 }

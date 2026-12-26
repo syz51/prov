@@ -178,7 +178,11 @@ Options: `--in <PATH>` (repeatable), `--out <PATH>` (repeatable), `--name <NAME>
    resolved executable.
 3. Runs the command with inherited stdin; stdout and stderr pass through to the terminal
    and are hashed, counted and stored next to the record (`--no-streams` keeps only hash and
-   count). The command sees pipes, not a terminal. While it runs, `prov` survives `Ctrl-C`
+   count). The command sees pipes, not a terminal. After the command exits, `prov` drains
+   stdout and stderr for up to 1 second; if a background process still holds either stream
+   open at that limit, `prov` stops draining, keeps everything written before the limit in
+   the record's stream files and on the terminal, and records a `streams-open` warning. While
+   it runs, `prov` survives `Ctrl-C`
    and `Ctrl-\` (SIGINT, SIGQUIT), which still reach the command, so an interrupted run is
    recorded with its signal. One that comes after `prov` reserves the record but before the
    command starts keeps the command from starting; `prov` then removes the record and exits
