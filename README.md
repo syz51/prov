@@ -77,6 +77,7 @@ All checkers emit [`rf.finding/1`](docs/schemas.md#findings) records (human-read
 - A file modified while being hashed is detected only when its size changes.
 - Argument redaction is heuristic: a secret without a known credential format, passed as a plain positional argument, after an option without a secret word in its name, or after a bare or lookup `KEY` option without a secret shape, is recorded as given. In the other direction, a hex digest or commit SHA after a bare `--key` is secret-shaped, so it is redacted and that run cannot be rerun.
 - Run records hold absolute paths (`cwd`, `program`, `git.toplevel`) and the recorded environment; keep the state directory out of public repositories if that matters.
+- After a `prov run` command exits, `prov` drains stdout and stderr for up to 1 second; if a background process keeps either pipe open past that limit, `prov` stops draining, records `streams-open`, and keeps only output written before the limit.
 - Reruns isolate only declared inputs and outputs; a command can still read or write anything it names by absolute path.
 
 ## Documentation
