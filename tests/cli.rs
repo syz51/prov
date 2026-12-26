@@ -1863,11 +1863,26 @@ fn killed_run_leaves_an_incomplete_marker() {
 #[cfg(unix)]
 #[test]
 fn rerun_compares_the_exit_signal() {
+    use std::os::unix::process::CommandExt;
     let t = tempfile::tempdir().unwrap();
     let d = t.path();
-    let out = prov_with(
-        d,
-        &[("SIG", "TERM")],
+    // Daemons and `nohup` ignore SIGHUP across exec; restore default dispositions for the
+    // signals this test sends to itself so the shell dies on them in every environment.
+    let run_with_sig = |sig: &str, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_prov"));
+        cmd.args(args).current_dir(d).env("SIG", sig);
+        // SAFETY: `signal` is async-signal-safe and the closure does nothing else.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        cmd.output().expect("run prov")
+    };
+    let out = run_with_sig(
+        "TERM",
         &[
             "run",
             "--state-dir",
@@ -1881,12 +1896,23 @@ fn rerun_compares_the_exit_signal() {
     );
     assert_eq!(out.status.code(), Some(128 + 15));
     let rec = record(&d.join("s")).0.to_str().unwrap().to_owned();
-    let (_, f) = rerun(d, &[("SIG", "TERM")], &rec, &[]);
+    let rerun_args = [
+        "run",
+        "rerun",
+        &rec,
+        "--state-dir",
+        "s",
+        "--quiet",
+        "--format",
+        "jsonl",
+    ];
+    let f = findings(&run_with_sig("TERM", &rerun_args));
     assert!(
         !f.iter().any(|x| x["rule"] == "exit-status-differs"),
         "{f:?}"
     );
-    let (out, f) = rerun(d, &[("SIG", "HUP")], &rec, &[]);
+    let out = run_with_sig("HUP", &rerun_args);
+    let f = findings(&out);
     assert_eq!(out.status.code(), Some(1));
     let e = f
         .iter()
