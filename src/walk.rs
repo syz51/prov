@@ -112,19 +112,22 @@ pub struct Walk {
 }
 
 #[cfg(unix)]
-fn file_id(meta: &std::fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
+fn file_id(meta: &walkdir::Metadata) -> Option<(u64, u64)> {
+    use walkdir::os::unix::MetadataExt;
     Some((meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn file_id(_meta: &std::fs::Metadata) -> Option<(u64, u64)> {
+fn file_id(_meta: &walkdir::Metadata) -> Option<(u64, u64)> {
     None
 }
 
-pub fn mtime_of(meta: &std::fs::Metadata) -> Option<String> {
-    let t = meta.modified().ok()?;
+fn format_mtime(t: std::time::SystemTime) -> Option<String> {
     jiff::Timestamp::try_from(t).ok().map(|ts| ts.to_string())
+}
+
+pub fn mtime_of(meta: &std::fs::Metadata) -> Option<String> {
+    format_mtime(meta.modified().ok()?)
 }
 
 fn rel_string(root: &Path, path: &Path) -> Result<String, String> {
@@ -242,7 +245,11 @@ pub fn walk(root: &Path, filter: &Filter, want_mtime: bool) -> Result<Walk> {
             abs: entry.path().to_path_buf(),
             kind: EntryKind::File {
                 bytes: meta.len(),
-                mtime: if want_mtime { mtime_of(&meta) } else { None },
+                mtime: if want_mtime {
+                    meta.modified().ok().and_then(format_mtime)
+                } else {
+                    None
+                },
             },
             file_id: file_id(&meta),
         });
@@ -286,5 +293,37 @@ mod tests {
         assert!(p.matches("docs/tmp/a/b.txt"));
         assert!(!p.matches("docs/tmpx/a"));
         assert!(!p.matches("a/builder"));
+    }
+
+    #[test]
+    fn walk_reports_mtime_and_file_id_matching_std_metadata() {
+        let t = tempfile::tempdir().unwrap();
+        let a = t.path().join("a.txt");
+        let b = t.path().join("b.txt");
+        std::fs::write(&a, b"hello").unwrap();
+        std::fs::write(&b, b"world").unwrap();
+        #[cfg(unix)]
+        std::fs::hard_link(&a, t.path().join("a_hardlink.txt")).unwrap();
+
+        let w = walk(t.path(), &Filter::default(), true).unwrap();
+        let by_rel = |rel: &str| w.entries.iter().find(|e| e.rel == rel).unwrap();
+
+        let std_a = std::fs::metadata(&a).unwrap();
+        let entry_a = by_rel("a.txt");
+        let EntryKind::File { bytes, mtime } = &entry_a.kind else {
+            panic!("expected file entry");
+        };
+        assert_eq!(*bytes, 5);
+        assert_eq!(*mtime, mtime_of(&std_a));
+        assert!(mtime.is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let expected_a = Some((std_a.dev(), std_a.ino()));
+            assert_eq!(entry_a.file_id, expected_a);
+            assert_eq!(by_rel("a_hardlink.txt").file_id, expected_a);
+            assert_ne!(by_rel("b.txt").file_id, expected_a);
+        }
     }
 }
