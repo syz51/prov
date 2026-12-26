@@ -14,6 +14,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # dtolnay/rust-toolchain selects Rust toolchains by ref/input and pre-creates future
+      # version tags (e.g. 1.120.0), so Dependabot must not bump it.
+      - dependency-name: dtolnay/rust-toolchain
     groups:
       actions:
         update-types: [minor, patch]
