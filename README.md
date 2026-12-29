@@ -44,7 +44,7 @@ prov lineage .research/runs
 ```yaml
 - name: Verify data manifest
   run: |
-    version="0.1.5"
+    version="0.1.6"
     archive="prov-${version}-x86_64-unknown-linux-gnu.tar.gz"
     mkdir -p "$RUNNER_TEMP/prov"
     curl -fsSL -o "$RUNNER_TEMP/prov/${archive}" "https://github.com/syz51/prov/releases/download/v${version}/${archive}"
