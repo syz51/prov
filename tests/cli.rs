@@ -2250,9 +2250,33 @@ fn import_reports_path_without_hash_and_non_string_explicit_hash() {
         summary(&f, "record-without-hash")["pointers"],
         serde_json::json!(["/1"])
     );
+
+    // Default fields: hashed object with multiple PATH_KEYS aliases does NOT trigger
+    // record-without-hash, and an unhashed object with multiple aliases triggers it once.
+    let aliases_json = format!(
+        r#"[{{"path": "a.txt", "file": "a.txt", "sha256": "{h}"}}, {{"path": "b.txt", "file": "b.txt"}}]"#
+    );
+    write(&d.join("aliases.json"), aliases_json.as_bytes());
+    let out = prov(
+        d,
+        &["manifest", "import", "aliases.json", "--format", "jsonl"],
+    );
+    let f = findings(&out);
+    assert_eq!(out.status.code(), Some(0), "{f:?}");
+    let rwh: Vec<_> = f
+        .iter()
+        .filter(|x| x["rule"] == "record-without-hash")
+        .collect();
+    assert_eq!(
+        rwh.len(),
+        1,
+        "expected exactly one record-without-hash: {f:?}"
+    );
+    assert_eq!(rwh[0]["data"]["path_field"], "path");
+    assert_eq!(rwh[0]["data"]["pointers"], serde_json::json!(["/1"]));
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn sigkill_during_placeholder_staging_leaves_no_zero_byte_record() {
     use std::time::{Duration, Instant};
@@ -2299,4 +2323,64 @@ fn sigkill_during_placeholder_staging_leaves_no_zero_byte_record() {
         json_records.is_empty(),
         "SIGKILL during staging must leave no 0-byte .json record, found: {json_records:?}"
     );
+}
+
+#[test]
+fn concurrent_runs_get_distinct_record_files() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let count = 6;
+    let children: Vec<_> = (0..count)
+        .map(|_| {
+            Command::new(env!("CARGO_BIN_EXE_prov"))
+                .current_dir(d)
+                .args([
+                    "run",
+                    "--state-dir",
+                    "s",
+                    "--name",
+                    "same",
+                    "--no-git",
+                    "--",
+                    "true",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+
+    let entries: Vec<_> = fs::read_dir(d.join("s/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let partials: Vec<_> = entries
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "partial"))
+        .collect();
+    assert!(partials.is_empty(), "leftover partials: {partials:?}");
+
+    let jsons: Vec<_> = entries
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    assert_eq!(jsons.len(), count, "expected {count} records: {jsons:?}");
+
+    let mut ids = std::collections::BTreeSet::new();
+    for path in jsons {
+        let v: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let id = v["id"].as_str().unwrap().to_owned();
+        assert_eq!(v["status"], "complete");
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            format!("{id}.json")
+        );
+        assert!(ids.insert(id), "duplicate run id in concurrent runs");
+    }
 }

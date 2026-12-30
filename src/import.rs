@@ -93,8 +93,10 @@ fn pairs(obj: &Map<String, Value>, opts: &ImportOptions) -> (Vec<Pair>, Vec<Stri
         let path_candidates = own(&opts.path_field, PATH_KEYS);
         let hash_candidates = own(&opts.hash_field, HASH_KEYS);
         let Some(hash) = first_any(&hash_candidates) else {
-            let path_only = first(&path_candidates)
-                .filter(|p| field(obj, p).is_some_and(|v| v.is_string()))
+            let path_only = path_candidates
+                .iter()
+                .find(|p| field(obj, p).is_some_and(|v| v.is_string()))
+                .cloned()
                 .into_iter()
                 .collect();
             return (Vec::new(), Vec::new(), path_only);
@@ -166,12 +168,17 @@ fn pairs(obj: &Map<String, Value>, opts: &ImportOptions) -> (Vec<Pair>, Vec<Stri
             None => {}
         }
     }
-    let mut path_orphans = Vec::new();
-    for k in PATH_KEYS {
-        if obj.get(*k).is_some_and(|v| v.is_string()) && !out.iter().any(|p| p.path == *k) {
-            path_orphans.push((*k).to_owned());
-        }
-    }
+    let has_generic_path_pair = out.iter().any(|p| PATH_KEYS.contains(&p.path.as_str()));
+    let path_orphans: Vec<String> = if has_generic_path_pair {
+        Vec::new()
+    } else {
+        PATH_KEYS
+            .iter()
+            .find(|k| obj.get(**k).is_some_and(|v| v.is_string()))
+            .map(|k| (*k).to_owned())
+            .into_iter()
+            .collect()
+    };
     (out, orphans, path_orphans)
 }
 
@@ -665,6 +672,47 @@ mod tests {
     fn generic_hash_field_must_hold_sha256() {
         let v = json!({"path": "a", "hash": "da39a3ee5e6b4b0d3255bfef95601890afd80709"});
         assert!(pairs(v.as_object().unwrap(), &opts()).0.is_empty());
+    }
+
+    #[test]
+    fn path_aliases_do_not_produce_false_positive_or_duplicate_path_orphans() {
+        let h = "a".repeat(64);
+        // Hashed object with multiple PATH_KEYS aliases has no path orphans.
+        let hashed = json!({
+            "path": "a.txt",
+            "file": "a.txt",
+            "relative_path": "a.txt",
+            "sha256": h,
+        });
+        let (p, hash_orphans, path_orphans) = pairs(hashed.as_object().unwrap(), &opts());
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].path, "path");
+        assert!(hash_orphans.is_empty());
+        assert!(path_orphans.is_empty());
+
+        // Unhashed object with multiple PATH_KEYS aliases reports only the first matching key.
+        let unhashed = json!({
+            "path": "b.txt",
+            "file": "b.txt",
+            "relative_path": "b.txt",
+        });
+        let (p, hash_orphans, path_orphans) = pairs(unhashed.as_object().unwrap(), &opts());
+        assert!(p.is_empty());
+        assert!(hash_orphans.is_empty());
+        assert_eq!(path_orphans, ["path"]);
+
+        // Prefixed hash pair does not suppress an unhashed generic path, and still deduplicates.
+        let mixed = json!({
+            "text_path": "a.txt",
+            "text_sha256": h,
+            "path": "b.txt",
+            "file": "b.txt",
+        });
+        let (p, hash_orphans, path_orphans) = pairs(mixed.as_object().unwrap(), &opts());
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].path, "text_path");
+        assert!(hash_orphans.is_empty());
+        assert_eq!(path_orphans, ["path"]);
     }
 
     #[test]
