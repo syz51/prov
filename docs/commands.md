@@ -131,6 +131,7 @@ whole file: a manifest that mixes path bases reports the others as missing.
 | `invalid-bytes` | warn | a size that is not a non-negative integer; size not checked |
 | `root-hint` | warn | more paths exist under another directory |
 | `record-without-path` | info | objects whose path field is present but null or not a string (for example failed downloads) |
+| `record-without-hash` | info | objects that have a path field but no hash field; content was not checked |
 | `hash-without-path` | info | SHA-256 values in objects that have no path field at all, counted by pointer pattern |
 | `import-mapping`, `root-chosen` | info | what was read and from where |
 

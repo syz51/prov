@@ -5,6 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1292,6 +1293,69 @@ impl Drop for CatchInterrupts {
     }
 }
 
+static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Stages a run placeholder into a `.partial` file and atomically links it into
+/// `<id>.json` without overwriting any existing record. Retries with `-2`, `-3`,
+/// ... on `AlreadyExists`. On failure returns the error and any `.partial`
+/// filename left behind for `abandon` to remove.
+fn stage_placeholder(
+    runs: &Path,
+    stamp: &str,
+    name: &str,
+) -> std::result::Result<(String, PathBuf), (anyhow::Error, Option<String>)> {
+    let mut id = format!("{stamp}-{name}");
+    let mut n = 1;
+    loop {
+        let p = runs.join(format!("{id}.json"));
+        let seq = PARTIAL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let partial_name = format!("{id}.{}.{seq}.partial", std::process::id());
+        let partial = runs.join(&partial_name);
+        let mut f = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let e =
+                    anyhow::Error::new(e).context(format!("cannot create {}", partial.display()));
+                return Err((e, None));
+            }
+        };
+        // Test hook, absent from release builds: wait here, with `.partial`
+        // created but not yet written or linked into `<id>.json`, so a SIGKILL
+        // leaves no 0-byte `<id>.json` and signal/write-failure tests can act.
+        #[cfg(debug_assertions)]
+        if let Some(go) = std::env::var_os("PROV_TEST_PAUSE_UNTIL") {
+            while !Path::new(&go).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if let Err(e) = f.write_all(placeholder(&id).as_bytes()) {
+            drop(f);
+            let e = anyhow::Error::new(e).context(format!("cannot write {}", partial.display()));
+            return Err((e, Some(partial_name)));
+        }
+        drop(f);
+        match fs::hard_link(&partial, &p) {
+            Ok(()) => {
+                let _ = fs::remove_file(&partial);
+                return Ok((id, p));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&partial);
+                n += 1;
+                id = format!("{stamp}-{name}-{n}");
+            }
+            Err(e) => {
+                let e = anyhow::Error::new(e).context(format!("cannot create {}", p.display()));
+                return Err((e, Some(partial_name)));
+            }
+        }
+    }
+}
+
 /// Ends a run that failed before its command started: removes the `files` it made in `runs`, so
 /// nothing is left behind, then dies by the signal that `interrupts` noted, if any, as prov
 /// would have without the guard. Returns the error to report otherwise, naming each file it
@@ -1430,39 +1494,11 @@ pub fn execute(spec: &RunSpec) -> Result<RunOutcome> {
         started.strftime("%Y%m%dT%H%M%S"),
         started.subsec_millisecond()
     );
-    let mut id = format!("{stamp}-{name}");
-    let mut n = 1;
     // Catch interrupts before the placeholder exists, so that none can leave it incomplete.
     let interrupts = CatchInterrupts::new();
-    let record_path = loop {
-        let p = runs.join(format!("{id}.json"));
-        match OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(mut f) => {
-                // Test hook, absent from release builds: wait here, with the placeholder
-                // created but not yet written, until the named file exists, so a test can send
-                // a signal before the command starts.
-                #[cfg(debug_assertions)]
-                if let Some(go) = std::env::var_os("PROV_TEST_PAUSE_UNTIL") {
-                    while !Path::new(&go).exists() {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-                if let Err(e) = f.write_all(placeholder(&id).as_bytes()) {
-                    drop(f);
-                    let e = anyhow::Error::new(e).context(format!("cannot write {}", p.display()));
-                    return Err(abandon(e, &runs, Some(format!("{id}.json")), interrupts));
-                }
-                break p;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                n += 1;
-                id = format!("{stamp}-{name}-{n}");
-            }
-            Err(e) => {
-                let e = anyhow::Error::new(e).context(format!("cannot create {}", p.display()));
-                return Err(abandon(e, &runs, None, interrupts));
-            }
-        }
+    let (id, record_path) = match stage_placeholder(&runs, &stamp, &name) {
+        Ok(res) => res,
+        Err((e, leftover)) => return Err(abandon(e, &runs, leftover, interrupts)),
     };
     let streams = |ext: &str| spec.store_streams.then(|| format!("{id}.{ext}"));
     let (out_rel, err_rel) = (streams("stdout"), streams("stderr"));
@@ -2804,5 +2840,71 @@ mod tests {
         assert_eq!(sha256_bytes(&stored), res.sha256);
         // Once tee dropped its reader, the writer gets EPIPE and exits.
         spammer.join().unwrap();
+    }
+
+    #[test]
+    fn stage_placeholder_preserves_existing_record_and_increments_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path();
+        let stamp = "20261230T000000.000Z";
+        let existing = runs.join(format!("{stamp}-job.json"));
+        fs::write(&existing, b"existing-record\n").unwrap();
+
+        let (id, path) = stage_placeholder(runs, stamp, "job").unwrap();
+        assert_eq!(id, format!("{stamp}-job-2"));
+        assert_eq!(path, runs.join(format!("{stamp}-job-2.json")));
+        assert_eq!(fs::read(&existing).unwrap(), b"existing-record\n");
+
+        let v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["id"], id);
+        assert_eq!(v["status"], "incomplete");
+
+        let partials: Vec<_> = fs::read_dir(runs)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+            .collect();
+        assert!(partials.is_empty(), "leftover partials: {partials:?}");
+    }
+
+    #[test]
+    fn stage_placeholder_concurrent_same_stamp_gets_distinct_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = Arc::new(dir.path().to_path_buf());
+        let stamp = "20261230T000000.000Z";
+        let workers = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(workers));
+
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let runs = Arc::clone(&runs);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    stage_placeholder(&runs, stamp, "job").unwrap()
+                })
+            })
+            .collect();
+
+        let mut ids = BTreeSet::new();
+        for h in handles {
+            let (id, path) = h.join().unwrap();
+            assert_eq!(
+                path.file_name().unwrap().to_str().unwrap(),
+                format!("{id}.json")
+            );
+            let v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(v["id"], id);
+            assert_eq!(v["status"], "incomplete");
+            assert!(ids.insert(id), "duplicate run id assigned");
+        }
+        assert_eq!(ids.len(), workers);
+
+        let partials: Vec<_> = fs::read_dir(runs.as_path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+            .collect();
+        assert!(partials.is_empty(), "leftover partials: {partials:?}");
     }
 }

@@ -2199,3 +2199,188 @@ fn run_bounds_drain_when_grandchild_keeps_writing() {
     let verify_out = prov(d, &["run", "verify", rec_path.to_str().unwrap()]);
     assert_eq!(verify_out.status.code(), Some(0), "{}", stderr(&verify_out));
 }
+
+#[test]
+fn import_reports_path_without_hash_and_non_string_explicit_hash() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    write(&d.join("a.txt"), b"a");
+    write(&d.join("b.txt"), b"b");
+    let h = prov::hash::sha256_bytes(b"a");
+
+    // Explicit fields: path-only entry gets record-without-hash; non-string hash gets invalid-hash.
+    let explicit =
+        format!(r#"[{{"p": "a.txt", "h": "{h}"}}, {{"p": "b.txt"}}, {{"p": "b.txt", "h": 123}}]"#);
+    write(&d.join("explicit.json"), explicit.as_bytes());
+    let out = prov(
+        d,
+        &[
+            "manifest",
+            "import",
+            "explicit.json",
+            "--path-field",
+            "p",
+            "--hash-field",
+            "h",
+            "--format",
+            "jsonl",
+        ],
+    );
+    let f = findings(&out);
+    assert_eq!(out.status.code(), Some(1), "{f:?}");
+    assert_eq!(
+        summary(&f, "record-without-hash")["pointers"],
+        serde_json::json!(["/1"])
+    );
+    assert!(
+        f.iter().any(|x| x["rule"] == "invalid-hash"),
+        "expected invalid-hash for non-string explicit hash: {f:?}"
+    );
+
+    // Default fields: path-only sibling in same record array gets record-without-hash.
+    let default_json = format!(r#"[{{"path": "a.txt", "sha256": "{h}"}}, {{"path": "b.txt"}}]"#);
+    write(&d.join("default.json"), default_json.as_bytes());
+    let out = prov(
+        d,
+        &["manifest", "import", "default.json", "--format", "jsonl"],
+    );
+    let f = findings(&out);
+    assert_eq!(out.status.code(), Some(0), "{f:?}");
+    assert_eq!(
+        summary(&f, "record-without-hash")["pointers"],
+        serde_json::json!(["/1"])
+    );
+
+    // Default fields: hashed object with multiple PATH_KEYS aliases does NOT trigger
+    // record-without-hash, and an unhashed object with multiple aliases triggers it once.
+    let aliases_json = format!(
+        r#"[{{"path": "a.txt", "file": "a.txt", "sha256": "{h}"}}, {{"path": "b.txt", "file": "b.txt"}}]"#
+    );
+    write(&d.join("aliases.json"), aliases_json.as_bytes());
+    let out = prov(
+        d,
+        &["manifest", "import", "aliases.json", "--format", "jsonl"],
+    );
+    let f = findings(&out);
+    assert_eq!(out.status.code(), Some(0), "{f:?}");
+    let rwh: Vec<_> = f
+        .iter()
+        .filter(|x| x["rule"] == "record-without-hash")
+        .collect();
+    assert_eq!(
+        rwh.len(),
+        1,
+        "expected exactly one record-without-hash: {f:?}"
+    );
+    assert_eq!(rwh[0]["data"]["path_field"], "path");
+    assert_eq!(rwh[0]["data"]["pointers"], serde_json::json!(["/1"]));
+}
+
+#[cfg(all(unix, debug_assertions))]
+#[test]
+fn sigkill_during_placeholder_staging_leaves_no_zero_byte_record() {
+    use std::time::{Duration, Instant};
+
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let go = d.join("go");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_prov"))
+        .current_dir(d)
+        .env("PROV_TEST_PAUSE_UNTIL", &go)
+        .args(["run", "--state-dir", "s", "--no-git", "--", "true"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let runs_dir = d.join("s/runs");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_partial = false;
+    while Instant::now() < deadline {
+        if let Ok(entries) = fs::read_dir(&runs_dir) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().ends_with(".partial") {
+                    saw_partial = true;
+                    break;
+                }
+            }
+        }
+        if saw_partial {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_partial, "expected .partial file while paused");
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let json_records: Vec<_> = fs::read_dir(&runs_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".json"))
+        .collect();
+    assert!(
+        json_records.is_empty(),
+        "SIGKILL during staging must leave no 0-byte .json record, found: {json_records:?}"
+    );
+}
+
+#[test]
+fn concurrent_runs_get_distinct_record_files() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let count = 6;
+    let children: Vec<_> = (0..count)
+        .map(|_| {
+            Command::new(env!("CARGO_BIN_EXE_prov"))
+                .current_dir(d)
+                .args([
+                    "run",
+                    "--state-dir",
+                    "s",
+                    "--name",
+                    "same",
+                    "--no-git",
+                    "--",
+                    "true",
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+
+    for child in children {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    }
+
+    let entries: Vec<_> = fs::read_dir(d.join("s/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let partials: Vec<_> = entries
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "partial"))
+        .collect();
+    assert!(partials.is_empty(), "leftover partials: {partials:?}");
+
+    let jsons: Vec<_> = entries
+        .iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    assert_eq!(jsons.len(), count, "expected {count} records: {jsons:?}");
+
+    let mut ids = std::collections::BTreeSet::new();
+    for path in jsons {
+        let v: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let id = v["id"].as_str().unwrap().to_owned();
+        assert_eq!(v["status"], "complete");
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            format!("{id}.json")
+        );
+        assert!(ids.insert(id), "duplicate run id in concurrent runs");
+    }
+}

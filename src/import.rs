@@ -77,25 +77,40 @@ struct Pair {
     bytes: Option<String>,
 }
 
-/// Field pairs in one object, and hash fields with no path partner.
-fn pairs(obj: &Map<String, Value>, opts: &ImportOptions) -> (Vec<Pair>, Vec<String>) {
+/// Field pairs in one object, hash fields with no path partner, and path
+/// fields with no hash partner.
+fn pairs(obj: &Map<String, Value>, opts: &ImportOptions) -> (Vec<Pair>, Vec<String>, Vec<String>) {
     let present = |k: &str| field(obj, k).is_some_and(|v| v.is_string() || v.is_null());
+    let any_present = |k: &str| field(obj, k).is_some();
     let first = |c: &[String]| c.iter().find(|k| present(k)).cloned();
+    let first_any = |c: &[String]| c.iter().find(|k| any_present(k)).cloned();
     let bytes_for = |c: &[String]| c.iter().find(|k| field(obj, k).is_some()).cloned();
     if opts.path_field.is_some() || opts.hash_field.is_some() {
         let own = |o: &Option<String>, d: &[&str]| match o {
             Some(f) => vec![f.clone()],
             None => d.iter().map(|s| (*s).to_owned()).collect(),
         };
-        let Some(hash) = first(&own(&opts.hash_field, HASH_KEYS)) else {
-            return (Vec::new(), Vec::new());
+        let path_candidates = own(&opts.path_field, PATH_KEYS);
+        let hash_candidates = own(&opts.hash_field, HASH_KEYS);
+        let Some(hash) = first_any(&hash_candidates) else {
+            let path_only = path_candidates
+                .iter()
+                .find(|p| field(obj, p).is_some_and(|v| v.is_string()))
+                .cloned()
+                .into_iter()
+                .collect();
+            return (Vec::new(), Vec::new(), path_only);
         };
-        let Some(path) = first(&own(&opts.path_field, PATH_KEYS)) else {
+        let Some(path) = first(&path_candidates) else {
             let named = field(obj, &hash).is_some_and(|v| !v.is_null());
-            return (Vec::new(), if named { vec![hash] } else { Vec::new() });
+            return (
+                Vec::new(),
+                if named { vec![hash] } else { Vec::new() },
+                Vec::new(),
+            );
         };
         let bytes = bytes_for(&own(&opts.bytes_field, BYTES_KEYS));
-        return (vec![Pair { path, hash, bytes }], Vec::new());
+        return (vec![Pair { path, hash, bytes }], Vec::new(), Vec::new());
     }
     let generic_sizes: Vec<String> = match &opts.bytes_field {
         Some(f) => vec![f.clone()],
@@ -153,7 +168,18 @@ fn pairs(obj: &Map<String, Value>, opts: &ImportOptions) -> (Vec<Pair>, Vec<Stri
             None => {}
         }
     }
-    (out, orphans)
+    let has_generic_path_pair = out.iter().any(|p| PATH_KEYS.contains(&p.path.as_str()));
+    let path_orphans: Vec<String> = if has_generic_path_pair {
+        Vec::new()
+    } else {
+        PATH_KEYS
+            .iter()
+            .find(|k| obj.get(**k).is_some_and(|v| v.is_string()))
+            .map(|k| (*k).to_owned())
+            .into_iter()
+            .collect()
+    };
+    (out, orphans, path_orphans)
 }
 
 /// Resolves a JSON pointer in which `*` matches every element or member.
@@ -293,12 +319,19 @@ pub fn import(opts: &ImportOptions) -> Result<(Manifest, Report)> {
     let mut index: HashMap<String, usize> = HashMap::new();
     let mut groups: BTreeMap<(String, String, String), Group> = BTreeMap::new();
     let mut orphans: BTreeMap<String, usize> = BTreeMap::new();
+    let mut path_only: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for (ptr, obj) in &objects {
-        let (found, lone) = pairs(obj, opts);
+        let (found, lone, no_hash) = pairs(obj, opts);
         for h in lone {
             *orphans
                 .entry(format!("{}/{}", shape(ptr), escape(&h)))
                 .or_default() += 1;
+        }
+        for p in no_hash {
+            path_only
+                .entry((shape(ptr), p))
+                .or_default()
+                .push(ptr.clone());
         }
         for pair in found {
             let fields = vec![pair.path.clone(), pair.hash.clone()];
@@ -438,6 +471,31 @@ pub fn import(opts: &ImportOptions) -> Result<(Manifest, Report)> {
             );
         }
         sources.push(m);
+    }
+    for ((ptr, pf), ptrs) in &path_only {
+        // Report path-only entries whose shape shares a record group (or when
+        // explicit fields were requested), avoiding noise on unrelated wrapper
+        // objects outside record arrays.
+        let explicit = opts.path_field.is_some() || opts.hash_field.is_some();
+        let in_record_shape = groups.keys().any(|(s, _, _)| s == ptr);
+        if explicit || in_record_shape {
+            report.push(
+                Finding::new(
+                    "record-without-hash",
+                    Severity::Info,
+                    &label,
+                    format!(
+                        "{} objects at {ptr} have a {pf:?} field but no hash field; content was not checked",
+                        ptrs.len()
+                    ),
+                )
+                .with_evidence(
+                    &label,
+                    ptrs.iter().take(5).cloned().collect::<Vec<_>>().join(", "),
+                )
+                .with_data(json!({"pointers": ptrs, "path_field": pf})),
+            );
+        }
     }
     if !orphans.is_empty() {
         let total: usize = orphans.values().sum();
@@ -591,7 +649,7 @@ mod tests {
     fn pairs_by_prefix() {
         let h = "a".repeat(64);
         let v = json!({"path": "a.pdf", "sha256": h, "text_path": "a.txt", "text_sha256": h, "raw_line_sha256": h, "bytes": 3});
-        let (p, orphans) = pairs(v.as_object().unwrap(), &opts());
+        let (p, orphans, _) = pairs(v.as_object().unwrap(), &opts());
         assert_eq!(
             p,
             [
@@ -614,6 +672,47 @@ mod tests {
     fn generic_hash_field_must_hold_sha256() {
         let v = json!({"path": "a", "hash": "da39a3ee5e6b4b0d3255bfef95601890afd80709"});
         assert!(pairs(v.as_object().unwrap(), &opts()).0.is_empty());
+    }
+
+    #[test]
+    fn path_aliases_do_not_produce_false_positive_or_duplicate_path_orphans() {
+        let h = "a".repeat(64);
+        // Hashed object with multiple PATH_KEYS aliases has no path orphans.
+        let hashed = json!({
+            "path": "a.txt",
+            "file": "a.txt",
+            "relative_path": "a.txt",
+            "sha256": h,
+        });
+        let (p, hash_orphans, path_orphans) = pairs(hashed.as_object().unwrap(), &opts());
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].path, "path");
+        assert!(hash_orphans.is_empty());
+        assert!(path_orphans.is_empty());
+
+        // Unhashed object with multiple PATH_KEYS aliases reports only the first matching key.
+        let unhashed = json!({
+            "path": "b.txt",
+            "file": "b.txt",
+            "relative_path": "b.txt",
+        });
+        let (p, hash_orphans, path_orphans) = pairs(unhashed.as_object().unwrap(), &opts());
+        assert!(p.is_empty());
+        assert!(hash_orphans.is_empty());
+        assert_eq!(path_orphans, ["path"]);
+
+        // Prefixed hash pair does not suppress an unhashed generic path, and still deduplicates.
+        let mixed = json!({
+            "text_path": "a.txt",
+            "text_sha256": h,
+            "path": "b.txt",
+            "file": "b.txt",
+        });
+        let (p, hash_orphans, path_orphans) = pairs(mixed.as_object().unwrap(), &opts());
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].path, "text_path");
+        assert!(hash_orphans.is_empty());
+        assert_eq!(path_orphans, ["path"]);
     }
 
     #[test]
