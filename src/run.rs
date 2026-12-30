@@ -1436,31 +1436,48 @@ pub fn execute(spec: &RunSpec) -> Result<RunOutcome> {
     let interrupts = CatchInterrupts::new();
     let record_path = loop {
         let p = runs.join(format!("{id}.json"));
-        match OpenOptions::new().write(true).create_new(true).open(&p) {
-            Ok(mut f) => {
-                // Test hook, absent from release builds: wait here, with the placeholder
-                // created but not yet written, until the named file exists, so a test can send
-                // a signal before the command starts.
-                #[cfg(debug_assertions)]
-                if let Some(go) = std::env::var_os("PROV_TEST_PAUSE_UNTIL") {
-                    while !Path::new(&go).exists() {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-                if let Err(e) = f.write_all(placeholder(&id).as_bytes()) {
-                    drop(f);
-                    let e = anyhow::Error::new(e).context(format!("cannot write {}", p.display()));
-                    return Err(abandon(e, &runs, Some(format!("{id}.json")), interrupts));
-                }
+        let partial_name = format!("{id}.{}.partial", std::process::id());
+        let partial = runs.join(&partial_name);
+        let mut f = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&partial)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                let e =
+                    anyhow::Error::new(e).context(format!("cannot create {}", partial.display()));
+                return Err(abandon(e, &runs, None, interrupts));
+            }
+        };
+        // Test hook, absent from release builds: wait here, with `.partial`
+        // created but not yet written or linked into `<id>.json`, so a SIGKILL
+        // leaves no 0-byte `<id>.json` and signal/write-failure tests can act.
+        #[cfg(debug_assertions)]
+        if let Some(go) = std::env::var_os("PROV_TEST_PAUSE_UNTIL") {
+            while !Path::new(&go).exists() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if let Err(e) = f.write_all(placeholder(&id).as_bytes()) {
+            drop(f);
+            let e = anyhow::Error::new(e).context(format!("cannot write {}", partial.display()));
+            return Err(abandon(e, &runs, Some(partial_name), interrupts));
+        }
+        drop(f);
+        match fs::hard_link(&partial, &p) {
+            Ok(()) => {
+                let _ = fs::remove_file(&partial);
                 break p;
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let _ = fs::remove_file(&partial);
                 n += 1;
                 id = format!("{stamp}-{name}-{n}");
             }
             Err(e) => {
                 let e = anyhow::Error::new(e).context(format!("cannot create {}", p.display()));
-                return Err(abandon(e, &runs, None, interrupts));
+                return Err(abandon(e, &runs, Some(partial_name), interrupts));
             }
         }
     };
