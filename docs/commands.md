@@ -227,7 +227,7 @@ embeds URL credentials (`scheme://user:pass@host`); its name, not its value, goe
   (`-----BEGIN …`), or a token prefix (`sk-`, `ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`,
   `github_pat_`, `glpat-`, `xoxb-`, `xoxp-`, `xapp-`, `hf_`, `npm_`, `pypi-`, `AKIA`,
   `AIza`) followed by letters, digits, `_` or `-` that include a run of at least 16
-  letters and digits with both (so `sk-resnet-baseline-large` is kept).
+  letters and digits with both (so `sk-resnet-baseline` is kept).
 - The value of an option whose name has a secret word as a whole `-`/`_`-separated part:
   `TOKEN`, `SECRET`, `PASS`, `PASSWORD`, `PASSWD`, `PASSPHRASE`, `PWD`, `PAT`, `AUTH`,
   `AUTHORIZATION`, `COOKIE`, `CREDENTIAL` or `CREDENTIALS` (`--token=…`, `--password …`;
