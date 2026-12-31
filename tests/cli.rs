@@ -1619,9 +1619,21 @@ fn interrupts_reach_the_command_and_the_record_is_still_written() {
 #[test]
 fn the_command_starts_with_the_interrupt_dispositions_prov_started_with() {
     use std::os::unix::process::CommandExt;
-    // prov catches interrupt and quit signals itself; the command must not inherit that. The
-    // command signals itself: it dies when prov started with the default disposition and
+    const SELF_SIGNAL_ENV: &str = "PROV_TEST_RAISE_SIGNAL";
+    if let Ok(sig) = std::env::var(SELF_SIGNAL_ENV) {
+        let sig: libc::c_int = sig.parse().expect("signal number");
+        // SAFETY: `raise` delivers `sig` to this process using the disposition inherited from
+        // `prov` (terminating immediately on SIG_DFL, or returning 0 on SIG_IGN).
+        assert_eq!(unsafe { libc::raise(sig) }, 0, "raise({sig}) failed");
+        return;
+    }
+
+    // prov catches interrupt and quit signals itself; the command must not inherit that. Re-exec
+    // this test binary directly instead of going through `/bin/sh`, because shells such as GNU
+    // bash ignore SIGQUIT for themselves even in non-interactive `sh -c` invocations. The child
+    // raises the signal on itself: it dies when prov started with the default disposition and
     // survives when prov started with the signal ignored, as under `nohup`.
+    let self_exe = std::env::current_exe().expect("test binary path");
     for (sig, name) in [(libc::SIGINT, "INT"), (libc::SIGQUIT, "QUIT")] {
         for (disposition, code, signal) in [
             (libc::SIG_DFL, Some(128 + sig), Some(sig)),
@@ -1630,19 +1642,25 @@ fn the_command_starts_with_the_interrupt_dispositions_prov_started_with() {
             let t = tempfile::tempdir().unwrap();
             let d = t.path();
             let mut command = Command::new(env!("CARGO_BIN_EXE_prov"));
-            command.current_dir(d).args([
-                "run",
-                "--state-dir",
-                "s",
-                "--no-git",
-                "--",
-                "sh",
-                "-c",
-                &format!("ulimit -c 0; kill -{name} $$; echo after"),
-            ]);
-            // SAFETY: `signal` is async-signal-safe and the closure does nothing else.
+            command
+                .current_dir(d)
+                .env(SELF_SIGNAL_ENV, sig.to_string())
+                .args(["run", "--state-dir", "s", "--no-git", "--"])
+                .arg(&self_exe)
+                .args([
+                    "--exact",
+                    "the_command_starts_with_the_interrupt_dispositions_prov_started_with",
+                    "--test-threads=1",
+                ]);
+            // SAFETY: `setrlimit` and `signal` are async-signal-safe and the closure does nothing
+            // else. No core file for SIGQUIT.
             unsafe {
                 command.pre_exec(move || {
+                    let zero = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    libc::setrlimit(libc::RLIMIT_CORE, &zero);
                     libc::signal(sig, disposition);
                     Ok(())
                 });
