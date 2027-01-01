@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
@@ -370,52 +371,98 @@ pub struct BuildStats {
     pub special: Vec<Skipped>,
 }
 
+fn absolute_parent_join(path: &Path) -> Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    Ok(match (abs.parent(), abs.file_name()) {
+        (Some(parent), Some(name)) => parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf())
+            .join(name),
+        _ => abs,
+    })
+}
+
 /// Absolute form of a path whose last component may not exist yet.
 pub fn absolute_lenient(path: &Path) -> Result<PathBuf> {
     if let Ok(p) = path.canonicalize() {
         return Ok(p);
     }
-    let abs = std::path::absolute(path)?;
-    match (abs.parent(), abs.file_name()) {
-        (Some(parent), Some(name)) => Ok(parent
-            .canonicalize()
-            .unwrap_or_else(|_| parent.to_path_buf())
-            .join(name)),
-        _ => Ok(abs),
-    }
+    absolute_parent_join(path)
 }
 
+static PARTIAL_SEQ: AtomicU64 = AtomicU64::new(0);
+
 /// Where an output file is written before it is renamed into place.
+///
+/// Retained for 0.1.x compatibility; [`write_atomic`] stages through per-process,
+/// per-call `<name>.<pid>.<seq>.partial` files so concurrent writers do not clobber
+/// each other.
 pub fn partial_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".partial");
     path.with_file_name(name)
 }
 
-/// Writes `path` through `<path>.partial`, renaming it into place only if `write` succeeds,
-/// so a failed write never leaves a truncated or half-written file under the final name.
+fn unique_partial_path(path: &Path, seq: u64) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{seq}.partial", std::process::id()));
+    path.with_file_name(name)
+}
+
+fn create_staging_file_with(
+    path: &Path,
+    seq_counter: &AtomicU64,
+) -> Result<(PathBuf, std::fs::File)> {
+    const MAX_ATTEMPTS: usize = 1024;
+    let mut last_err = None;
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+        let tmp = unique_partial_path(path, seq);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = Some((tmp, e));
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot create {}", tmp.display()));
+            }
+        }
+    }
+    let (tmp, e) = last_err.expect("MAX_ATTEMPTS > 0");
+    Err(e).with_context(|| format!("cannot create {}", tmp.display()))
+}
+
+struct StagingGuard(Option<PathBuf>);
+
+impl Drop for StagingGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Writes `path` through a unique `<path>.<pid>.<seq>.partial` staging file, renaming it into
+/// place only if `write` succeeds, so concurrent writers do not clobber each other and a failed
+/// write or rename never leaves a truncated file under the final name or leaks a staging file.
 pub fn write_atomic<T>(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<T>) -> Result<T> {
-    let tmp = partial_path(path);
-    let file =
-        std::fs::File::create(&tmp).with_context(|| format!("cannot create {}", tmp.display()))?;
+    let (tmp, file) = create_staging_file_with(path, &PARTIAL_SEQ)?;
+    let mut guard = StagingGuard(Some(tmp.clone()));
     let mut w = std::io::BufWriter::new(file);
     let result = write(&mut w).and_then(|v| {
         w.flush()?;
         Ok(v)
     });
     drop(w);
-    match result {
-        Ok(v) => {
-            std::fs::rename(&tmp, path)
-                .with_context(|| format!("cannot rename {} into place", tmp.display()))?;
-            Ok(v)
-        }
-        Err(e) => {
-            // The partial file is ours and incomplete; the original error is what matters.
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
-    }
+    let v = result?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("cannot rename {} into place", tmp.display()))?;
+    guard.0 = None;
+    Ok(v)
 }
 
 pub fn build(opts: &BuildOptions, out: &mut dyn Write) -> Result<BuildStats> {
@@ -431,6 +478,11 @@ pub fn build(opts: &BuildOptions, out: &mut dyn Write) -> Result<BuildStats> {
                 let rel = rel.to_string_lossy().replace('\\', "/");
                 excludes.push(format!("/{}", globset::escape(&rel)));
             }
+        }
+        let abs_in_parent = absolute_parent_join(output)?;
+        if let Ok(rel) = abs_in_parent.strip_prefix(&root) {
+            let rel = rel.to_string_lossy().replace('\\', "/");
+            excludes.push(format!("/{}.*.partial", globset::escape(&rel)));
         }
     }
     let filter = Filter::new(&opts.includes, &excludes, 0)?;
@@ -1044,4 +1096,236 @@ pub fn diff(a: &Manifest, b: &Manifest) -> Report {
 
 fn fmt_opt(v: Option<u64>) -> String {
     v.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn partial_files_in(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".partial"))
+            .collect()
+    }
+
+    #[test]
+    fn write_atomic_stages_through_unique_partial_and_preserves_partial_path() {
+        assert_eq!(
+            partial_path(Path::new("dir/m.jsonl")),
+            PathBuf::from("dir/m.jsonl.partial")
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.jsonl");
+        let pid_prefix = format!("m.jsonl.{}.", std::process::id());
+        let mut saw_staging = None;
+
+        write_atomic(&dest, |w| {
+            assert!(!dest.exists(), "destination must not exist before rename");
+            let partials = partial_files_in(dir.path());
+            assert_eq!(partials.len(), 1, "expected one staging file: {partials:?}");
+            assert_ne!(partials[0], "m.jsonl.partial");
+            assert!(
+                partials[0].starts_with(&pid_prefix) && partials[0].ends_with(".partial"),
+                "unexpected staging name: {}",
+                partials[0]
+            );
+            saw_staging = Some(partials[0].clone());
+            w.write_all(b"hello\n")?;
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(saw_staging.is_some());
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "hello\n");
+        assert!(partial_files_in(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn create_staging_file_retries_on_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("m.jsonl");
+        let seq = AtomicU64::new(0);
+        let colliding = unique_partial_path(&dest, 0);
+        std::fs::write(&colliding, b"existing").unwrap();
+
+        let (tmp, _file) = create_staging_file_with(&dest, &seq).unwrap();
+        assert_eq!(tmp, unique_partial_path(&dest, 1));
+        assert_eq!(std::fs::read(&colliding).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn write_atomic_concurrent_writers_do_not_clobber_or_corrupt() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("shared.jsonl");
+        let threads = 8usize;
+        let iters = 16usize;
+        let barrier = Barrier::new(threads);
+
+        let expected: HashSet<String> = (0..threads)
+            .flat_map(|t| {
+                (0..iters).map(move |i| {
+                    let line = format!("thread={t:02} iter={i:02} payload=0123456789abcdef\n");
+                    line.repeat(200)
+                })
+            })
+            .collect();
+
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let dest = &dest;
+                let barrier = &barrier;
+                let expected = &expected;
+                s.spawn(move || {
+                    barrier.wait();
+                    for i in 0..iters {
+                        let line = format!("thread={t:02} iter={i:02} payload=0123456789abcdef\n");
+                        let body = line.repeat(200);
+                        write_atomic(dest, |w| {
+                            w.write_all(body.as_bytes())?;
+                            Ok(())
+                        })
+                        .unwrap();
+                        let got = std::fs::read_to_string(dest).unwrap();
+                        assert!(
+                            expected.contains(&got),
+                            "corrupted or truncated content observed (len={})",
+                            got.len()
+                        );
+                    }
+                });
+            }
+        });
+
+        let final_content = std::fs::read_to_string(&dest).unwrap();
+        assert!(expected.contains(&final_content));
+        assert!(
+            partial_files_in(dir.path()).is_empty(),
+            "leftover staging files: {:?}",
+            partial_files_in(dir.path())
+        );
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_staging_file_on_write_and_rename_failure() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Write failure preserves previous content and removes the staging file.
+        let dest = dir.path().join("m.jsonl");
+        std::fs::write(&dest, b"previous\n").unwrap();
+        let err = write_atomic::<()>(&dest, |w| {
+            w.write_all(b"incomplete")?;
+            bail!("simulated write error");
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated write error"));
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous\n");
+        assert!(partial_files_in(dir.path()).is_empty());
+
+        // Rename failure (destination is a non-empty directory) removes the staging file.
+        let dir_dest = dir.path().join("occupied_dir");
+        std::fs::create_dir(&dir_dest).unwrap();
+        std::fs::write(dir_dest.join("keep.txt"), b"stay").unwrap();
+        let err = write_atomic(&dir_dest, |w| {
+            w.write_all(b"cannot replace a directory\n")?;
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("cannot rename"),
+            "unexpected error: {err:#}"
+        );
+        assert!(dir_dest.is_dir());
+        assert_eq!(std::fs::read(dir_dest.join("keep.txt")).unwrap(), b"stay");
+        assert!(
+            partial_files_in(dir.path()).is_empty(),
+            "staging file leaked after rename failure: {:?}",
+            partial_files_in(dir.path())
+        );
+    }
+
+    #[test]
+    fn build_inside_root_excludes_legacy_and_unique_staging_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("r");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(root.join("other.partial"), b"keep me").unwrap();
+        std::fs::write(root.join("m.jsonl.partial"), b"legacy staging").unwrap();
+        std::fs::write(root.join("m.jsonl.99999.7.partial"), b"concurrent staging").unwrap();
+        std::fs::write(
+            root.join("sub/m.jsonl.99999.7.partial"),
+            b"different dir stays",
+        )
+        .unwrap();
+
+        let out_path = root.join("m.jsonl");
+        let opts = BuildOptions {
+            root: root.clone(),
+            includes: Vec::new(),
+            excludes: Vec::new(),
+            mtime: false,
+            output: Some(out_path.clone()),
+        };
+        write_atomic(&out_path, |w| build(&opts, w)).unwrap();
+
+        let manifest = read_manifest(&out_path).unwrap();
+        assert!(manifest.header.excludes.contains(&"/m.jsonl".to_owned()));
+        assert!(
+            manifest
+                .header
+                .excludes
+                .contains(&"/m.jsonl.partial".to_owned())
+        );
+        assert!(
+            manifest
+                .header
+                .excludes
+                .contains(&"/m.jsonl.*.partial".to_owned())
+        );
+
+        let paths: Vec<&str> = manifest.records.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["a.txt", "other.partial", "sub/m.jsonl.99999.7.partial"]
+        );
+
+        // Verification against the same root should also ignore both staging patterns.
+        let report = verify(&manifest, &root, "m.jsonl").unwrap();
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.severity == Severity::Error || f.rule == "file-new"),
+            "unexpected findings: {:?}",
+            report.findings
+        );
+
+        // Glob metacharacters in the output filename stay escaped in the unique-staging exclude.
+        let glob_out = root.join("m[1].jsonl");
+        std::fs::write(root.join("m[1].jsonl.42.0.partial"), b"staging").unwrap();
+        std::fs::write(root.join("m1.jsonl.42.0.partial"), b"unrelated").unwrap();
+        let opts2 = BuildOptions {
+            root: root.clone(),
+            includes: Vec::new(),
+            excludes: Vec::new(),
+            mtime: false,
+            output: Some(glob_out.clone()),
+        };
+        write_atomic(&glob_out, |w| build(&opts2, w)).unwrap();
+        let m2 = read_manifest(&glob_out).unwrap();
+        let paths2: Vec<&str> = m2.records.iter().map(|r| r.path.as_str()).collect();
+        assert!(
+            !paths2.contains(&"m[1].jsonl.42.0.partial"),
+            "staging file should be excluded: {paths2:?}"
+        );
+        assert!(
+            paths2.contains(&"m1.jsonl.42.0.partial"),
+            "non-matching filename should stay recorded: {paths2:?}"
+        );
+    }
 }

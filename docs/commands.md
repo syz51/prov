@@ -30,8 +30,9 @@ that matches a directory applies to everything under it: an excluded directory i
 descended into, and `--include sub` records every file under `sub`. When the output file
 lies inside the root it is excluded automatically.
 
-With `-o`, the manifest is written to `<output>.partial` and renamed into place only when
-the build finishes, so a failed build leaves an existing manifest untouched.
+With `-o`, the manifest is written to a temporary `<output>.<pid>.<seq>.partial` file and
+renamed into place only when the build finishes, so a failed build leaves an existing
+manifest untouched.
 
 Files that exist but cannot be recorded (unreadable, non-UTF-8 name, changed while being
 hashed) are listed in the summary record and make the build exit `1`. Sockets, FIFOs and
@@ -139,7 +140,8 @@ Verification then uses the `manifest verify` rules; entries with a null hash are
 `hash-unchecked`. Findings carry the entry's JSON pointer and fields as evidence
 (`/files/3 (path, sha256)`). `-o` writes the records, sorted by path and followed by a
 summary record, as an `rf.manifest/1` whose header has `complete: false` (written through
-`<output>.partial` like `build -o`); `--no-verify` only converts. A file in which nothing
+a temporary `<output>.<pid>.<seq>.partial` file like `build -o`); `--no-verify` only
+converts. A file in which nothing
 pairs exits `2`.
 
 ## `prov dupes <dir>`
