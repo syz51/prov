@@ -1448,13 +1448,44 @@ fn manifest_build_failure_keeps_the_existing_output() {
     let out = prov(d, &["manifest", "build", "missing-dir", "-o", "m.jsonl"]);
     assert_eq!(out.status.code(), Some(2));
     assert_eq!(fs::read(d.join("m.jsonl")).unwrap(), b"previous\n");
-    assert!(!d.join("m.jsonl.partial").exists());
-    // A successful build inside the root does not list its own partial file.
+    let leftovers: Vec<_> = fs::read_dir(d)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected no .partial files after failed build: {leftovers:?}"
+    );
+    // A rename failure (output path is an existing directory) also cleans up its staging file.
     tree(&d.join("r"));
+    fs::create_dir(d.join("out_dir")).unwrap();
+    write(&d.join("out_dir/keep.txt"), b"stay");
+    let out = prov(d, &["manifest", "build", "r", "-o", "out_dir"]);
+    assert_eq!(out.status.code(), Some(2));
+    let leftovers: Vec<_> = fs::read_dir(d)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "expected no .partial files after rename failure: {leftovers:?}"
+    );
+    // A successful build inside the root excludes its own, legacy, and concurrent staging files.
+    write(&d.join("r/m.jsonl.partial"), b"legacy staging");
+    write(&d.join("r/m.jsonl.99999.0.partial"), b"concurrent staging");
     let out = prov(d, &["manifest", "build", "r", "-o", "r/m.jsonl"]);
     assert_eq!(out.status.code(), Some(0));
     let text = fs::read_to_string(d.join("r/m.jsonl")).unwrap();
     assert!(!text.contains("\"path\":\"m.jsonl"), "{text}");
+    let out = verify(d, &d.join("r/m.jsonl"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
 }
 
 #[test]
