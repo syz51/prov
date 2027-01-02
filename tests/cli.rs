@@ -2433,3 +2433,92 @@ fn concurrent_runs_get_distinct_record_files() {
         assert!(ids.insert(id), "duplicate run id in concurrent runs");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn run_final_record_staging_preserves_legacy_partial_and_cleans_up_on_rename_error() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+
+    // Success path: a pre-existing `<id>.json.partial` must neither be clobbered nor deleted,
+    // and no staging `.partial` leftovers may remain.
+    let out = prov(
+        d,
+        &[
+            "run",
+            "--state-dir",
+            "s1",
+            "--no-git",
+            "--no-streams",
+            "--",
+            "sh",
+            "-c",
+            r#"p=$(echo s1/runs/*.json); printf 'keep-me\n' > "$p.partial""#,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stderr(&out));
+    let (record_path, v) = record(&d.join("s1"));
+    assert_eq!(v["status"], "complete");
+    let legacy_name = format!(
+        "{}.partial",
+        record_path.file_name().unwrap().to_string_lossy()
+    );
+    let legacy_path = d.join("s1/runs").join(&legacy_name);
+    assert_eq!(
+        fs::read(&legacy_path).unwrap(),
+        b"keep-me\n",
+        "pre-existing <id>.json.partial was clobbered or removed"
+    );
+    let partials: Vec<String> = fs::read_dir(d.join("s1/runs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".partial"))
+        .collect();
+    assert_eq!(partials, vec![legacy_name]);
+
+    // Rename-failure path: replacing `<id>.json` with a non-empty directory forces rename to fail.
+    // prov must exit 125 with the unsaved record on stderr, preserve `<id>.json.partial`, and
+    // clean up its own staging file.
+    let out = prov(
+        d,
+        &[
+            "run",
+            "--state-dir",
+            "s2",
+            "--no-git",
+            "--no-streams",
+            "--",
+            "sh",
+            "-c",
+            r#"p=$(echo s2/runs/*.json); printf 'keep-on-fail\n' > "$p.partial"; rm "$p"; mkdir "$p"; printf 'x' > "$p/keep""#,
+        ],
+    );
+    assert_eq!(out.status.code(), Some(125), "{}", stderr(&out));
+    let err = stderr(&out);
+    assert!(err.contains("the command ran"), "{err}");
+    assert!(err.contains("the unsaved run record follows"), "{err}");
+    assert!(err.contains("\"schema\": \"rf.run/1\""), "{err}");
+    assert!(err.contains("\"status\": \"complete\""), "{err}");
+
+    let runs2 = d.join("s2/runs");
+    let dir_name = fs::read_dir(&runs2)
+        .unwrap()
+        .map(|e| e.unwrap())
+        .find(|e| e.path().is_dir())
+        .expect("expected directory occupying <id>.json")
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    let legacy2_name = format!("{dir_name}.partial");
+    assert_eq!(
+        fs::read(runs2.join(&legacy2_name)).unwrap(),
+        b"keep-on-fail\n",
+        "pre-existing <id>.json.partial was clobbered or removed on rename error"
+    );
+    let partials2: Vec<String> = fs::read_dir(&runs2)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".partial"))
+        .collect();
+    assert_eq!(partials2, vec![legacy2_name]);
+}
