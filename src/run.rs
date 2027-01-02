@@ -1761,24 +1761,28 @@ pub fn execute(spec: &RunSpec) -> Result<RunOutcome> {
         findings,
         rerun_of: spec.rerun_of.clone(),
     };
-    let partial = runs.join(format!("{id}.json.partial"));
-    let mut data = serde_json::to_vec_pretty(&record).map_err(|e| after_start(e.into()))?;
-    data.push(b'\n');
-    let written = fs::write(&partial, &data)
-        .with_context(|| format!("cannot write {}", partial.display()))
-        .and_then(|()| {
-            fs::rename(&partial, &record_path)
-                .with_context(|| format!("cannot write {}", record_path.display()))
-        });
-    if let Err(e) = written {
-        let _ = fs::remove_file(&partial);
-        return Err(e.context(AfterStart {
-            record: Some(String::from_utf8_lossy(&data).into_owned()),
-        }));
-    }
+    write_final_record(&record_path, &record)?;
     Ok(RunOutcome {
         record,
         path: record_path,
+    })
+}
+
+/// Stages the completed `rf.run/1` record through `manifest::write_atomic` (unique
+/// `<record_path>.<pid>.<seq>.partial` file, cleaned up on error) and wraps any failure in
+/// [`AfterStart`] with the serialized record so callers can still emit it on stderr.
+fn write_final_record(record_path: &Path, record: &RunRecord) -> Result<()> {
+    let mut data = serde_json::to_vec_pretty(record)
+        .map_err(|e| anyhow::Error::new(e).context(AfterStart { record: None }))?;
+    data.push(b'\n');
+    crate::manifest::write_atomic(record_path, |w| {
+        w.write_all(&data)
+            .with_context(|| format!("cannot write {}", record_path.display()))
+    })
+    .map_err(|e| {
+        e.context(AfterStart {
+            record: Some(String::from_utf8_lossy(&data).into_owned()),
+        })
     })
 }
 
@@ -2909,5 +2913,122 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().ends_with(".partial"))
             .collect();
         assert!(partials.is_empty(), "leftover partials: {partials:?}");
+    }
+
+    fn sample_run_record(id: &str) -> RunRecord {
+        let empty_sha = sha256_bytes(b"");
+        RunRecord {
+            schema: SCHEMA.to_owned(),
+            id: id.to_owned(),
+            status: RecordStatus::Complete,
+            name: "job".to_owned(),
+            tool: "prov".to_owned(),
+            tool_version: crate::VERSION.to_owned(),
+            argv: vec!["true".to_owned()],
+            argv_redacted: Vec::new(),
+            cwd: "/tmp/work".to_owned(),
+            started_at: "2026-12-30T00:00:00Z".to_owned(),
+            ended_at: "2026-12-30T00:00:01Z".to_owned(),
+            duration_ms: 1000,
+            exit: ExitInfo {
+                success: true,
+                code: Some(0),
+                signal: None,
+            },
+            env: BTreeMap::new(),
+            env_redacted: Vec::new(),
+            env_allowlist: Vec::new(),
+            git: json!({"status": "skipped", "reason": "--no-git"}),
+            tools: BTreeMap::new(),
+            program: None,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            stdout: StreamInfo {
+                bytes: 0,
+                sha256: empty_sha.clone(),
+                path: None,
+            },
+            stderr: StreamInfo {
+                bytes: 0,
+                sha256: empty_sha,
+                path: None,
+            },
+            findings: Vec::new(),
+            rerun_of: None,
+        }
+    }
+
+    fn partial_names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".partial"))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_final_record_uses_write_atomic_and_preserves_legacy_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path();
+        let id = "20261230T000000.000Z-job";
+        let record_path = runs.join(format!("{id}.json"));
+        let legacy_partial = runs.join(format!("{id}.json.partial"));
+        fs::write(&record_path, placeholder(id)).unwrap();
+        fs::write(&legacy_partial, b"pre-existing-partial\n").unwrap();
+
+        let record = sample_run_record(id);
+        write_final_record(&record_path, &record).unwrap();
+
+        let loaded = read_record(&record_path).unwrap();
+        assert_eq!(loaded.id, id);
+        assert_eq!(loaded.status, RecordStatus::Complete);
+        assert_eq!(
+            fs::read(&legacy_partial).unwrap(),
+            b"pre-existing-partial\n"
+        );
+        assert_eq!(partial_names_in(runs), vec![format!("{id}.json.partial")]);
+    }
+
+    #[test]
+    fn write_final_record_preserves_after_start_and_legacy_partial_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path();
+        let id = "20261230T000000.000Z-job";
+        let record = sample_run_record(id);
+        let expected_json = format!("{}\n", serde_json::to_string_pretty(&record).unwrap());
+
+        // Rename failure: destination is a non-empty directory.
+        let record_path = runs.join(format!("{id}.json"));
+        fs::create_dir(&record_path).unwrap();
+        fs::write(record_path.join("keep.txt"), b"stay").unwrap();
+        let legacy_partial = runs.join(format!("{id}.json.partial"));
+        fs::write(&legacy_partial, b"pre-existing-partial\n").unwrap();
+
+        let err = write_final_record(&record_path, &record).unwrap_err();
+        let after = err
+            .downcast_ref::<AfterStart>()
+            .expect("rename failure should carry AfterStart context");
+        assert_eq!(after.record.as_deref(), Some(expected_json.as_str()));
+        assert_eq!(
+            fs::read(&legacy_partial).unwrap(),
+            b"pre-existing-partial\n",
+            "pre-existing {id}.json.partial must neither be clobbered nor deleted"
+        );
+        assert_eq!(
+            partial_names_in(runs),
+            vec![format!("{id}.json.partial")],
+            "staging .partial file must be removed after rename failure"
+        );
+
+        // Staging create/write failure: parent directory does not exist.
+        let missing_path = runs.join("missing-runs").join(format!("{id}.json"));
+        let err = write_final_record(&missing_path, &record).unwrap_err();
+        let after = err
+            .downcast_ref::<AfterStart>()
+            .expect("staging failure should carry AfterStart context");
+        assert_eq!(after.record.as_deref(), Some(expected_json.as_str()));
     }
 }
